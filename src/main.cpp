@@ -10,12 +10,18 @@
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
 
+constexpr unsigned long RECONNECT_INTERVAL_MS = 5000;
+constexpr unsigned long TIMER_INTERVAL_MS = 1000;
+constexpr unsigned long BUTTON_DEBOUNCE_MS = 50;
+constexpr unsigned long NOTIFICATION_DURATION_MS = 3000;
+constexpr long DEFAULT_MANUAL_TIME_SECONDS = 3600;
+
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
 // Konfigurasi WiFi & MQTT Wokwi
 const char* ssid = "Wokwi-GUEST";
 const char* password = "";
-const char* mqtt_server = "mqtt-dashboard.com"; // <-- Sudah diubah ke mqtt-dashboard.com
+const char* mqtt_server = "mqtt-dashboard.com";
 
 WiFiClient espClient;
 PubSubClient client(espClient);
@@ -30,6 +36,112 @@ bool isActive = false;
 unsigned long lastTick = 0;
 unsigned long lastReconnectAttempt = 0;
 bool lastBtnState = HIGH;
+String statusMessage = "";
+unsigned long statusMessageUntil = 0;
+
+void setRelayState(bool enabled) {
+  digitalWrite(RELAY_PIN, enabled ? HIGH : LOW);
+}
+
+void showStatusMessage(const String& message) {
+  statusMessage = message;
+  statusMessageUntil = millis() + NOTIFICATION_DURATION_MS;
+}
+
+bool isStatusMessageVisible() {
+  return statusMessage.length() > 0 && millis() < statusMessageUntil;
+}
+
+long parseDurationFromMessage(const String& message, size_t prefixLength) {
+  String value = message.substring(prefixLength);
+  value.trim();
+  return value.toInt();
+}
+
+String formatTime(long seconds) {
+  if (seconds < 0) {
+    seconds = 0;
+  }
+
+  int hours = seconds / 3600;
+  int minutes = (seconds % 3600) / 60;
+  int secs = seconds % 60;
+
+  String formatted;
+  if (hours < 10) formatted += "0";
+  formatted += String(hours);
+  formatted += ":";
+  if (minutes < 10) formatted += "0";
+  formatted += String(minutes);
+  formatted += ":";
+  if (secs < 10) formatted += "0";
+  formatted += String(secs);
+
+  return formatted;
+}
+
+void publishStatus(const String& payload) {
+  if (client.connected()) {
+    client.publish(topic_status, payload.c_str());
+  }
+}
+
+void publishSessionState(const char* status) {
+  String payload = "{\"status\":\"";
+  payload += status;
+  payload += "\",\"lamp\":\"";
+  payload += (isActive ? "ON" : "OFF");
+  payload += "\"}";
+  publishStatus(payload);
+}
+
+void startSession(long durationSeconds, const char* status) {
+  if (durationSeconds <= 0) {
+    Serial.println("Durasi START tidak valid");
+    return;
+  }
+
+  timeLeft = durationSeconds;
+  isActive = true;
+  lastTick = millis();
+  setRelayState(true);
+  showStatusMessage("SEWA DIMULAI");
+  publishSessionState(status);
+}
+
+void stopSession(const char* status) {
+  isActive = false;
+  timeLeft = 0;
+  lastTick = millis();
+  setRelayState(false);
+  showStatusMessage("SEWA DIHENTIKAN");
+  publishSessionState(status);
+}
+
+void addTime(long additionalSeconds) {
+  if (additionalSeconds <= 0) {
+    Serial.println("Durasi ADD tidak valid");
+    return;
+  }
+
+  timeLeft += additionalSeconds;
+  if (timeLeft < 0) {
+    timeLeft = 0;
+  }
+
+  if (!isActive) {
+    isActive = true;
+    setRelayState(true);
+  }
+
+  lastTick = millis();
+  showStatusMessage("WAKTU DITAMBAH");
+
+  String payload = "{\"status\":\"TIME_ADDED\",\"message\":\"WAKTU DITAMBAH\",\"time_left\":";
+  payload += String(timeLeft);
+  payload += "}";
+  publishStatus(payload);
+}
 
 void setup_wifi() {
   WiFi.begin(ssid, password);
@@ -42,24 +154,25 @@ void setup_wifi() {
 
 // Fungsi yang dipanggil saat ada pesan MQTT masuk dari Webclient (Kasir)
 void callback(char* topic, byte* payload, unsigned int length) {
+  (void)topic;
+
   String message;
   for (int i = 0; i < length; i++) {
     message += (char)payload[i];
   }
+  message.trim();
   Serial.println("Perintah Kasir Masuk: " + message);
 
-  // Format pesan: START [detik] (Contoh: "START 7200" untuk 2 jam)
-  if (message.startsWith("START")) {
-    timeLeft = message.substring(6).toInt();
-    isActive = true;
-    digitalWrite(RELAY_PIN, HIGH); // Relay menyala, Lampu HIDUP
-    client.publish(topic_status, "{\"status\":\"STARTED\", \"lamp\":\"ON\"}");
+  if (message.startsWith("START ")) {
+    long durationSeconds = parseDurationFromMessage(message, 6);
+    startSession(durationSeconds, "STARTED");
+  }
+  else if (message.startsWith("ADD ")) {
+    long additionalSeconds = parseDurationFromMessage(message, 4);
+    addTime(additionalSeconds);
   }
   else if (message == "STOP") {
-    isActive = false;
-    timeLeft = 0;
-    digitalWrite(RELAY_PIN, LOW); // Relay mati, Lampu MATI
-    client.publish(topic_status, "{\"status\":\"STOPPED\", \"lamp\":\"OFF\"}");
+    stopSession("STOPPED");
   }
 }
 
@@ -80,7 +193,7 @@ void setup() {
   // Inisialisasi Pin
   pinMode(RELAY_PIN, OUTPUT);
   pinMode(BTN_PIN, INPUT_PULLUP);
-  digitalWrite(RELAY_PIN, LOW); // Pastikan lampu mati di awal
+  setRelayState(false); // Pastikan lampu mati di awal
 
   // Inisialisasi Layar OLED
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
@@ -105,8 +218,7 @@ void loop() {
   // 1. Logika Reconnect MQTT Non-Blocking
   if (!client.connected()) {
     unsigned long now = millis();
-    // Coba reconnect setiap 5 detik tanpa menghentikan timer (delay)
-    if (now - lastReconnectAttempt > 5000) {
+    if (now - lastReconnectAttempt > RECONNECT_INTERVAL_MS) {
       lastReconnectAttempt = now;
       if (reconnect()) {
         lastReconnectAttempt = 0;
@@ -119,43 +231,38 @@ void loop() {
   // 2. Logika Tombol Darurat/Manual di Meja (Debounced)
   bool currentBtnState = digitalRead(BTN_PIN);
   if (currentBtnState == LOW && lastBtnState == HIGH) {
-    delay(50); // Mencegah bouncing
+    delay(BUTTON_DEBOUNCE_MS); // Mencegah bouncing
     if (digitalRead(BTN_PIN) == LOW) {
       if (isActive) {
-        isActive = false;
-        timeLeft = 0;
-        digitalWrite(RELAY_PIN, LOW);
-        if (client.connected()) client.publish(topic_status, "{\"status\":\"STOPPED_MANUAL\", \"lamp\":\"OFF\"}");
+        stopSession("STOPPED_MANUAL");
       } else {
-        isActive = true;
-        timeLeft = 3600; // Jika tombol ditekan, aktif 1 jam (3600 detik)
-        digitalWrite(RELAY_PIN, HIGH);
-        if (client.connected()) client.publish(topic_status, "{\"status\":\"STARTED_MANUAL\", \"lamp\":\"ON\"}");
+        startSession(DEFAULT_MANUAL_TIME_SECONDS, "STARTED_MANUAL");
       }
     }
   }
   lastBtnState = currentBtnState;
 
   // 3. Logika Timer (Berjalan setiap 1000ms / 1 Detik)
-  if (isActive && millis() - lastTick >= 1000) {
+  if (isActive && millis() - lastTick >= TIMER_INTERVAL_MS) {
     lastTick = millis();
-    timeLeft--;
+    if (timeLeft > 0) {
+      timeLeft--;
+    }
 
     // Jika Waktu Habis
     if (timeLeft <= 0) {
-      isActive = false;
-      digitalWrite(RELAY_PIN, LOW);
-      if (client.connected()) client.publish(topic_status, "{\"status\":\"TIME_UP\", \"lamp\":\"OFF\"}");
+      stopSession("TIME_UP");
     }
     // Publish update waktu ke kasir setiap 1 menit (60 detik)
     else if (timeLeft % 60 == 0) {
       String payload = "{\"time_left\":" + String(timeLeft) + "}";
-      if (client.connected()) client.publish(topic_status, payload.c_str());
+      publishStatus(payload);
     }
   }
 
   // 4. Update Tampilan Layar OLED
   display.clearDisplay();
+  display.setTextColor(WHITE);
 
   display.setTextSize(1);
   display.setCursor(0, 0);
@@ -164,25 +271,21 @@ void loop() {
   display.setCursor(0, 20);
   if (isActive) {
     display.setTextSize(2);
-
-    // Kalkulasi Jam, Menit, Detik
-    int h = timeLeft / 3600;
-    int m = (timeLeft % 3600) / 60;
-    int s = timeLeft % 60;
-
-    // Format teks agar rapi (Contoh: 01:05:09)
-    if (h < 10) display.print("0");
-    display.print(h);
-    display.print(":");
-    if (m < 10) display.print("0");
-    display.print(m);
-    display.print(":");
-    if (s < 10) display.print("0");
-    display.print(s);
+    display.print(formatTime(timeLeft));
 
   } else {
     display.setTextSize(2);
     display.print("OPEN"); // Meja siap disewa
+  }
+
+  display.setTextSize(1);
+  display.setCursor(0, 42);
+  if (isStatusMessageVisible()) {
+    display.print(statusMessage);
+  } else if (isActive) {
+    display.print("Timer sedang berjalan");
+  } else {
+    display.print("Meja siap disewa");
   }
 
   // Status Indikator di bagian bawah layar
