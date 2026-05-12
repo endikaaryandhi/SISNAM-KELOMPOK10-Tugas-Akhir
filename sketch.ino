@@ -15,7 +15,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 // Konfigurasi WiFi & MQTT Wokwi
 const char* ssid = "Wokwi-GUEST";
 const char* password = "";
-const char* mqtt_server = "mqtt-dashboard.com"; // <-- Sudah diubah ke mqtt-dashboard.com
+const char* mqtt_server = "mqtt-dashboard.com"; 
 
 WiFiClient espClient;
 PubSubClient client(espClient);
